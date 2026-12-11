@@ -98,7 +98,10 @@ const PhotoEditor = {
       const hasDesc = /[gjpqyQ,;()]/.test(text);
       const hSize = (bot - top) / (hasDesc ? 0.95 : 0.74);
       const span = ws[ws.length - 1].x1 - ws[0].x0;
-      const style = this.sampleStyle(ws[0]);
+      // style from all words in the line: bold if the typical word has thick strokes
+      const styles = ws.map(w => this.sampleStyle(w));
+      const inks = styles.map(st => st.ink).sort((a, b) => a - b);
+      const style = { color: styles[0].color, bold: inks[inks.length >> 1] > 0.34 };
       const ctx = this.ctx;
       ctx.font = `${style.bold ? 700 : 400} 100px ${this.fontFamily(text)}`;
       const wSize = 100 * span / Math.max(1, ctx.measureText(text).width);
@@ -124,7 +127,7 @@ const PhotoEditor = {
     const x0 = Math.max(0, Math.floor(w.x0) - pad), y0 = Math.max(0, Math.floor(w.y0) - pad);
     const x1 = Math.min(c.width, Math.ceil(w.x1) + pad), y1 = Math.min(c.height, Math.ceil(w.y1) + pad);
     const W = x1 - x0, H = y1 - y0;
-    if (W < 2 || H < 2) return { bg: [255, 255, 255], color: "#000000", bold: false };
+    if (W < 2 || H < 2) return { bg: [255, 255, 255], color: "#000000", ink: 0 };
     const d = this.ctx.getImageData(x0, y0, W, H).data;
     const ring = [], inner = [];
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
@@ -140,7 +143,7 @@ const PhotoEditor = {
     const color = "#" + [avg(0), avg(1), avg(2)].map(v => v.toString(16).padStart(2, "0")).join("");
     const maxD = sorted.length ? sorted[0][0] : 0;
     const ink = sorted.filter(t => t[0] > maxD * 0.5).length / Math.max(1, inner.length);
-    return { bg, color, bold: ink > 0.3 };
+    return { bg, color, ink };
   },
 
   drawBoxes() {
