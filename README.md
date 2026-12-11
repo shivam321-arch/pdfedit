@@ -1,14 +1,24 @@
-# PDFEdit — edit text inside any PDF (free)
+# PDFEdit — edit text inside any PDF or photo (free)
 
 Upload a PDF, click a word to change or delete it, or click anywhere to add new text,
 then download the edited PDF. Text keeps its position, size and colour, and re-uses the
 PDF's own embedded font whenever that font contains the needed letters (otherwise the
 closest standard font: Helvetica / Times / Courier, regular or bold).
 
+## Photo editor
+JPG / PNG / WEBP photos are edited entirely in the browser: text is read with
+tesseract.js (English, or Hindi + English), words can be changed, deleted or added,
+and the rest of the line closes up. Download as JPG, PNG, PDF or Word.
+
+## Downloads
+PDF, Word (.docx, via pdf2docx — slow on the free server for long files),
+JPG or PNG (a zip with one image per page for multi-page PDFs).
+
 ## Files
 - `app.py` – FastAPI server (upload, page images, edit, add, undo, download)
 - `engine.py` – PDF editing logic (PyMuPDF)
-- `static/index.html` – the editor page
+- `static/index.html`, `style.css`, `app.js` – home page + PDF editor
+- `static/photo.js` – photo editor (runs in the browser)
 - `render.yaml` – one-click deploy settings for Render
 
 ## Run on your computer

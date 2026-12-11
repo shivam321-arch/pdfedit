@@ -227,8 +227,9 @@ def replace_words(doc, fonts, page_no, word_ids, new_text, reflow=True):
             y0 = min(w["bbox"].y0 for w in follow)
             y1 = max(w["bbox"].y1 for w in follow)
             clip = pymupdf.Rect(follow[0]["bbox"].x0 - 0.3, y0, follow[-1]["bbox"].x1 + 0.3, y1)
-            # keep an untouched copy so the moved words look exactly like before
-            src = pymupdf.open(stream=doc.tobytes(), filetype="pdf")
+            # keep an untouched copy of this page so the moved words look exactly like before
+            src = pymupdf.open()
+            src.insert_pdf(doc, from_page=page_no, to_page=page_no)
         else:
             follow = []
 
@@ -239,7 +240,7 @@ def replace_words(doc, fonts, page_no, word_ids, new_text, reflow=True):
         info.update(write_text(page, fonts, first, new_text, first["origin"]))
     if clip is not None:
         # redraw the following words (as exact vector copy of the original) at the new place
-        page.show_pdf_page(clip + (shift, 0, shift, 0), src, page_no, clip=clip)
+        page.show_pdf_page(clip + (shift, 0, shift, 0), src, 0, clip=clip)
         info["shifted"] = len(follow)
         info["overflow"] = max(0.0, clip.x1 + shift - page.rect.width + 20) if shift > 0 else 0.0
     elif new_text:
