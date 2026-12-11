@@ -89,6 +89,7 @@ class EditReq(BaseModel):
     page: int
     word_ids: list[int]
     text: str
+    reflow: bool = True
 
 
 @app.post("/api/doc/{doc_id}/edit")
@@ -96,7 +97,7 @@ def edit(doc_id: str, req: EditReq):
     s = _get(doc_id)
     doc = _open(s)
     try:
-        info = engine.replace_words(doc, engine.FontCache(doc), req.page, req.word_ids, req.text)
+        info = engine.replace_words(doc, engine.FontCache(doc), req.page, req.word_ids, req.text, reflow=req.reflow)
     except ValueError as e:
         raise HTTPException(400, str(e))
     _commit(s, doc)

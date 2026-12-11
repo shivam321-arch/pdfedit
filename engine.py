@@ -175,20 +175,75 @@ def write_text(page, fonts, style_word, text, origin):
     return {"font_used": fontname, "same_font": same, "width": width}
 
 
-def replace_words(doc, fonts, page_no, word_ids, new_text):
+def _followers(all_words, sel):
+    """Words after the selection on the same visual line, up to a big gap
+    (a big gap means a separate column, e.g. a right-aligned date)."""
+    first, last = sel[0], sel[-1]
+    size = first["size"]
+    base_y = first["origin"][1]
+    ids = {w["id"] for w in sel}
+    cands = sorted(
+        (w for w in all_words
+         if w["id"] not in ids
+         and abs(w["origin"][1] - base_y) < 0.35 * size
+         and w["bbox"].x0 >= last["bbox"].x1 - 0.5),
+        key=lambda w: w["bbox"].x0,
+    )
+    out, prev_x1 = [], last["bbox"].x1
+    for w in cands:
+        if w["bbox"].x0 - prev_x1 > 2.5 * size:
+            break
+        out.append(w)
+        prev_x1 = w["bbox"].x1
+    return out
+
+
+def replace_words(doc, fonts, page_no, word_ids, new_text, reflow=True):
     page = doc[page_no]
-    words = {w["id"]: w for w in extract_words(page)}
+    all_words = extract_words(page)
+    words = {w["id"]: w for w in all_words}
     sel = sorted((words[i] for i in word_ids if i in words), key=lambda w: (w["line"], w["bbox"].x0))
     if not sel:
         raise ValueError("No words selected")
     first = sel[0]
     span_x1 = max(w["bbox"].x1 for w in sel)
-    remove_words(page, sel)
-    info = {"same_font": True, "font_used": None, "overflow": 0.0}
-    if new_text.strip():
-        info = write_text(page, fonts, first, new_text, first["origin"])
-        # how far the new text runs past the removed area (may overlap what follows)
-        info["overflow"] = max(0.0, first["origin"][0] + info["width"] - span_x1)
+    new_text = new_text.strip()
+
+    # words after the selection on the same line, to slide left/right
+    follow = _followers(all_words, sel) if reflow and all(w["line"] == first["line"] or
+                                                          abs(w["origin"][1] - first["origin"][1]) < 1
+                                                          for w in sel) else []
+    new_width = 0.0
+    if new_text:
+        _, _, f, _ = _choose_font(page, fonts, first, new_text)
+        new_width = f.text_length(new_text, fontsize=first["size"])
+
+    shift, clip, src = 0.0, None, None
+    if follow:
+        gap = follow[0]["bbox"].x0 - sel[-1]["bbox"].x1        # the normal space after the word
+        target_x0 = (first["origin"][0] + new_width + gap) if new_text else first["bbox"].x0
+        shift = target_x0 - follow[0]["bbox"].x0
+        if abs(shift) > 0.3:
+            y0 = min(w["bbox"].y0 for w in follow)
+            y1 = max(w["bbox"].y1 for w in follow)
+            clip = pymupdf.Rect(follow[0]["bbox"].x0 - 0.3, y0, follow[-1]["bbox"].x1 + 0.3, y1)
+            # keep an untouched copy so the moved words look exactly like before
+            src = pymupdf.open(stream=doc.tobytes(), filetype="pdf")
+        else:
+            follow = []
+
+    remove_words(page, sel + follow)
+
+    info = {"same_font": True, "font_used": None, "overflow": 0.0, "shifted": 0}
+    if new_text:
+        info.update(write_text(page, fonts, first, new_text, first["origin"]))
+    if clip is not None:
+        # redraw the following words (as exact vector copy of the original) at the new place
+        page.show_pdf_page(clip + (shift, 0, shift, 0), src, page_no, clip=clip)
+        info["shifted"] = len(follow)
+        info["overflow"] = max(0.0, clip.x1 + shift - page.rect.width + 20) if shift > 0 else 0.0
+    elif new_text:
+        info["overflow"] = max(0.0, first["origin"][0] + new_width - span_x1)
     return info
 
 

@@ -50,6 +50,7 @@
     <button data-mode="add" title="Click anywhere to add new text">➕ Add text</button>
   </div>
   <label class="help" id="lineWrap" hidden><input type="checkbox" id="lineMode"> Select whole line</label>
+  <label class="help" id="reflowWrap" hidden title="After an edit or delete, the rest of the line slides over so no gap is left"><input type="checkbox" id="reflow" checked> Auto-fix spacing</label>
   <button id="undo" hidden disabled>↶ Undo</button>
   <button id="newFile" hidden>New file</button>
   <button id="download" class="primary" hidden>⬇ Download PDF</button>
@@ -113,7 +114,7 @@ async function upload(file) {
     DOC = await api("/api/upload", { method: "POST", body: fd });
   } catch (e) { return toast(e.message); }
   drop.hidden = true;
-  ["#modes", "#lineWrap", "#undo", "#newFile", "#download"].forEach(s => $(s).hidden = false);
+  ["#modes", "#lineWrap", "#reflowWrap", "#undo", "#newFile", "#download"].forEach(s => $(s).hidden = false);
   versions = 1; $("#undo").disabled = true;
   if (!DOC.has_text) toast("This PDF looks scanned (an image), so its words can't be edited yet. You can still add text.", 6000);
   buildPages();
@@ -231,7 +232,7 @@ async function apply(forceText) {
       page = sel.page;
       res = await api(`/api/doc/${DOC.id}/edit`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ page, word_ids: [...sel.ids], text })
+        body: JSON.stringify({ page, word_ids: [...sel.ids], text, reflow: $("#reflow").checked })
       });
     }
     versions = res.versions; $("#undo").disabled = versions <= 1;

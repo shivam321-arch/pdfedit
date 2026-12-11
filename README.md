@@ -29,5 +29,5 @@ Open http://127.0.0.1:8000
 - Scanned PDFs (photos of paper) have no real text, so words can't be edited (needs OCR — future).
 - Some PDFs (e.g. ones printed from a browser) use "Type3" fonts that can't be re-used;
   new text then uses the closest standard font.
-- If the new text is longer than the old one it is not re-flowed; the app warns you.
+- "Auto-fix spacing" slides the rest of the same line left/right after an edit or delete. Text does not yet flow onto the next line.
 - Uploaded files live in server memory for 1 hour; Render free plan sleeps when idle.
