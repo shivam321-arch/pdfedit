@@ -179,22 +179,57 @@ function paintSel(layer, ids) {
 }
 
 // ================================================================ PDF EDITOR
+let _pdfjs = null;
+async function loadPdfJs() {
+  if (_pdfjs) return _pdfjs;
+  const lib = await import("/static/vendor/pdf.min.mjs");
+  lib.GlobalWorkerOptions.workerSrc = "/static/vendor/pdf.worker.min.mjs";
+  return (_pdfjs = lib);
+}
+
 const PdfEditor = {
   doc: null, words: {}, loaded: new Set(), observer: null, sel: null,
 
   async open(file) {
-    UI.busy(`Uploading ${file.name}…`);
+    UI.busy(`Opening ${file.name}…`);
+    const buf = await file.arrayBuffer();
     const fd = new FormData(); fd.append("file", file);
-    try { this.doc = await api("/api/upload", { method: "POST", body: fd }); }
-    catch (e) { UI.busy(false); return UI.toast(e.message, 5000); }
+    this.uploading = api("/api/upload", { method: "POST", body: fd });   // runs in the background
+    this.pdfjs = null; this.local = null; this.override = {};
+    try {
+      this.pdfjs = await loadPdfJs();
+      this.local = await this.pdfjs.getDocument({ data: new Uint8Array(buf) }).promise;
+    } catch (e) { console.warn("pdf.js not available, using server pictures", e); }
+
+    if (this.local) {
+      const sizes = [];
+      for (let i = 1; i <= this.local.numPages; i++) {
+        const vp = (await this.local.getPage(i)).getViewport({ scale: 1 });
+        sizes.push([vp.width, vp.height]);
+        if (this.local.numPages > 60 && i === 1) { // very long files: assume same size, fix up later
+          for (let j = 2; j <= this.local.numPages; j++) sizes.push([vp.width, vp.height]);
+          break;
+        }
+      }
+      this.doc = { id: null, pages: this.local.numPages, sizes, has_text: true };
+    } else {
+      try { this.doc = await this.uploading; } catch (e) { UI.busy(false); return UI.toast(e.message, 5000); }
+    }
     UI.busy(false);
     UI.cur = this; this.words = {}; this.loaded = new Set(); this.sel = null; this.pending = []; this.running = 0;
     const n = this.doc.pages;
     showEditor("pdf", file.name, `${n} page${n > 1 ? "s" : ""} · ${(file.size / 1048576).toFixed(1)} MB`);
     $("#pageCount").textContent = n; $("#pageNo").max = n;
     if (n > 1) { $("#jpgNote").textContent = "zip, 1 per page"; $("#pngNote").textContent = "zip, 1 per page"; }
-    if (!this.doc.has_text) UI.toast("This PDF looks scanned (it is a picture of text). Words can't be edited directly. Tip: download it as JPG and use the photo editor.", 8000);
     this.build();
+
+    // when the upload finishes, words become clickable
+    try {
+      const info = await this.uploading;
+      this.doc.id = info.id; this.doc.sizes = info.sizes; this.doc.has_text = info.has_text;
+      if (!info.has_text) UI.toast("This PDF looks scanned (it is a picture of text). Words can't be edited directly. Tip: download it as JPG and use the photo editor.", 8000);
+      for (const p of this.loaded) this.loadWords(p);
+    } catch (e) { UI.toast(e.message, 6000); }
   },
 
   build() {
@@ -208,7 +243,7 @@ const PdfEditor = {
       const div = document.createElement("div");
       div.className = "page"; div.dataset.page = n;
       div.style.aspectRatio = `${w} / ${h}`;
-      div.innerHTML = `<div class="ph">Page ${n + 1}</div><img alt="" hidden><div class="layer"></div><span class="pnum">${n + 1}</span>`;
+      div.innerHTML = `<div class="ph">Page ${n + 1}</div><img alt="" hidden><canvas hidden></canvas><div class="layer"></div><span class="pnum">${n + 1}</span>`;
       div.querySelector(".layer").addEventListener("click", e => this.layerClick(e, n));
       wrap.appendChild(div);
       this.observer.observe(div);
@@ -239,24 +274,74 @@ const PdfEditor = {
   async load(n, force) {
     if (this.loaded.has(n) && !force) return;
     this.loaded.add(n);
+    try {
+      if (this.local) await this.renderLocal(n);
+      else await this.renderServer(n);
+    } catch (e) { this.loaded.delete(n); console.warn(e); return; }
+    if (force || !this.words[n]) await this.loadWords(n);
+    this.trim();
+  },
+
+  // free memory: drop the pictures of pages far away from the screen (they redraw when you come back)
+  trim() {
+    if (!this.local) return;
+    for (const n of [...this.loaded]) {
+      const r = this.pageDiv(n).getBoundingClientRect();
+      if (r.bottom < -3000 || r.top > innerHeight + 3000) {
+        const c = this.pageDiv(n).querySelector("canvas");
+        c.width = c.height = 0; c.hidden = true;
+        this.loaded.delete(n);
+      }
+    }
+  },
+
+  async renderLocal(n) {
+    const div = this.pageDiv(n), canvas = div.querySelector("canvas");
+    const src = this.override[n] || this.local;
+    const page = await src.getPage(this.override[n] ? 1 : n + 1);
+    const base = page.getViewport({ scale: 1 });
+    const scale = Math.min(3, (div.clientWidth * (window.devicePixelRatio || 1)) / base.width);
+    const vp = page.getViewport({ scale });
+    const off = document.createElement("canvas");
+    off.width = Math.round(vp.width); off.height = Math.round(vp.height);
+    await page.render({ canvasContext: off.getContext("2d"), viewport: vp }).promise;
+    canvas.width = off.width; canvas.height = off.height;
+    canvas.getContext("2d").drawImage(off, 0, 0);
+    canvas.hidden = false; div.querySelector(".ph")?.remove();
+  },
+
+  async renderServer(n) {
     const div = this.pageDiv(n), img = div.querySelector("img");
     const scale = Math.min(2.2, Math.max(1.2, (div.clientWidth * (window.devicePixelRatio || 1)) / this.doc.sizes[n][0]));
-    await new Promise(res => {
+    await new Promise((res, rej) => {
       const tmp = new Image();
       tmp.onload = () => { img.src = tmp.src; img.hidden = false; div.querySelector(".ph")?.remove(); res(); };
-      tmp.onerror = () => { this.loaded.delete(n); res(); };
+      tmp.onerror = rej;
       tmp.src = `/api/doc/${this.doc.id}/page/${n}.jpg?scale=${scale.toFixed(2)}&t=${Date.now()}`;
     });
+  },
+
+  async loadWords(n) {
+    if (!this.doc.id) return;            // upload still running; called again when done
     try {
       const { words } = await api(`/api/doc/${this.doc.id}/page/${n}/words`);
       this.words[n] = words;
       const [pw, ph] = this.doc.sizes[n];
-      addWordBoxes(div.querySelector(".layer"), words, pw, ph, (e, w) => this.wordClick(e, n, w));
+      addWordBoxes(this.pageDiv(n).querySelector(".layer"), words, pw, ph, (e, w) => this.wordClick(e, n, w));
     } catch (e) { UI.toast(e.message); }
   },
 
+  // after an edit: get just that page back from the server and redraw it
+  async refresh(n) {
+    if (this.local) {
+      const bytes = await (await fetch(`/api/doc/${this.doc.id}/page/${n}.pdf?t=${Date.now()}`)).arrayBuffer();
+      this.override[n] = await this.pdfjs.getDocument({ data: new Uint8Array(bytes) }).promise;
+    }
+    await this.load(n, true);
+  },
+
   wordClick(e, n, w) {
-    if (UI.mode !== "edit") return;
+    if (UI.mode !== "edit" || !this.doc.id) return;
     const same = this.sel && this.sel.page === n;
     const ids = pickWords(this.words[n], w, e.shiftKey && same, same ? this.sel.ids : null);
     this.sel = { page: n, ids };
@@ -275,6 +360,7 @@ const PdfEditor = {
 
   layerClick(e, n) {
     if (UI.mode !== "add") { closePop(); return; }
+    if (!this.doc.id) return UI.toast("Still uploading, one moment…", 1500);
     const r = e.currentTarget.getBoundingClientRect();
     const [pw, ph] = this.doc.sizes[n];
     const x = (e.clientX - r.left) / r.width * pw, y = (e.clientY - r.top) / r.height * ph;
@@ -285,7 +371,7 @@ const PdfEditor = {
         UI.busy("Adding text…");
         try {
           const res = await api(`/api/doc/${this.doc.id}/add`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ page: n, x, y, text }) });
-          UI.setUndo(res.can_undo); await this.load(n, true); UI.toast("Text added ✓", 1500);
+          UI.setUndo(res.can_undo); await this.refresh(n); UI.toast("Text added ✓", 1500);
         } finally { UI.busy(false); }
       },
     }, "");
@@ -299,7 +385,7 @@ const PdfEditor = {
         body: JSON.stringify({ page: n, word_ids: ids, text, reflow: UI.reflow() }),
       });
       UI.setUndo(res.can_undo);
-      await this.load(n, true);
+      await this.refresh(n);
       if (text.trim() && res.same_font === false) UI.toast("Done. The original font couldn't be reused here, so the closest standard font was used.", 4200);
       else if (res.overflow > 1) UI.toast("Done, but the line now runs close to the page edge. Check it.", 4200);
       else UI.toast(text.trim() ? "Updated ✓" : "Deleted ✓", 1400);
@@ -308,16 +394,17 @@ const PdfEditor = {
 
   async undo() {
     closePop();
-    const res = await api(`/api/doc/${this.doc.id}/undo`, { method: "POST" });
-    UI.setUndo(res.can_undo);
-    // reload visible pages; others reload when scrolled to
-    const visible = [...this.loaded];
-    this.loaded = new Set();
-    for (const n of visible) if (this.near(n)) this.load(n, true);
-    UI.toast("Undone", 1200);
+    UI.busy("Undoing…");
+    try {
+      const res = await api(`/api/doc/${this.doc.id}/undo`, { method: "POST" });
+      UI.setUndo(res.can_undo);
+      if (res.page != null) await this.refresh(res.page);
+      UI.toast("Undone", 1200);
+    } finally { UI.busy(false); }
   },
 
   async download(fmt) {
+    if (!this.doc.id) await this.uploading.catch(() => {});
     const label = { pdf: "PDF", docx: "Word file", jpg: "JPG images", png: "PNG images" }[fmt];
     UI.busy(`Preparing ${label}…${fmt === "docx" ? " (this can take a minute for long files)" : ""}`);
     try {

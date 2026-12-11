@@ -3,6 +3,7 @@
 Run locally:  uvicorn app:app --reload   then open http://127.0.0.1:8000
 """
 import io
+import mimetypes
 import os
 import tempfile
 import threading
@@ -19,14 +20,14 @@ from pydantic import BaseModel
 
 import engine
 
+mimetypes.add_type("text/javascript", ".mjs")
 app = FastAPI(title="PDFEdit")
 STATIC = Path(__file__).parent / "static"
 MAX_MB = 50
 SESSION_TTL = 60 * 60            # uploaded files are forgotten after 1 hour
-HISTORY_MAX_BYTES = 80 * 1024**2  # undo memory per file
-HISTORY_MAX_STEPS = 25
+HISTORY_MAX_STEPS = 30
 
-# id -> {"name", "history": [bytes], "doc": Document|None, "lock": Lock, "touched": ts}
+# id -> {"name", "doc": Document, "undo": [(page_no, one-page PDF bytes)], "lock": Lock, "touched": ts}
 SESSIONS: dict[str, dict] = {}
 _global_lock = threading.Lock()
 
@@ -47,19 +48,20 @@ def _get(doc_id: str):
 
 
 def _doc(s):
-    """Open document, cached between requests (callers must hold s['lock'])."""
-    if s["doc"] is None:
-        s["doc"] = pymupdf.open(stream=s["history"][-1], filetype="pdf")
+    """The open document (callers must hold s['lock'])."""
     return s["doc"]
 
 
-def _commit(s, doc):
-    s["history"].append(doc.tobytes(garbage=1, deflate=True))
-    s["doc"] = doc
-    while len(s["history"]) > 1 and (
-        len(s["history"]) > HISTORY_MAX_STEPS or sum(map(len, s["history"])) > HISTORY_MAX_BYTES
-    ):
-        s["history"].pop(0)
+def _page_pdf(doc, n) -> bytes:
+    one = pymupdf.open()
+    one.insert_pdf(doc, from_page=n, to_page=n)
+    return one.tobytes(garbage=3, deflate=True)
+
+
+def _remember(s, n):
+    """Save a copy of page n before it is changed, for undo (only that page, so it is fast)."""
+    s["undo"].append((n, _page_pdf(s["doc"], n)))
+    del s["undo"][:-HISTORY_MAX_STEPS]
 
 
 def _safe(name: str, default: str) -> str:
@@ -96,7 +98,7 @@ async def upload(file: UploadFile = File(...)):
     # look at up to 5 pages to decide whether the PDF has real text
     has_text = any(doc[i].get_text("text").strip() for i in range(min(5, doc.page_count)))
     doc_id = uuid.uuid4().hex
-    SESSIONS[doc_id] = {"name": file.filename or "document.pdf", "history": [data], "doc": doc,
+    SESSIONS[doc_id] = {"name": file.filename or "document.pdf", "doc": doc, "undo": [],
                         "lock": threading.Lock(), "touched": time.time()}
     return {"id": doc_id, "pages": doc.page_count, "has_text": has_text,
             "sizes": [[p.rect.width, p.rect.height] for p in doc]}
@@ -136,13 +138,14 @@ def edit(doc_id: str, req: EditReq):
     s = _get(doc_id)
     with s["lock"]:
         doc = _doc(s)
+        _remember(s, req.page)
         try:
             info = engine.replace_words(doc, engine.FontCache(doc), req.page, req.word_ids, req.text,
                                         reflow=req.reflow)
         except ValueError as e:
+            s["undo"].pop()
             raise HTTPException(400, str(e))
-        _commit(s, doc)
-        return {"ok": True, **info, "can_undo": len(s["history"]) > 1}
+        return {"ok": True, **info, "page": req.page, "can_undo": bool(s["undo"])}
 
 
 class AddReq(BaseModel):
@@ -160,6 +163,7 @@ def add(doc_id: str, req: AddReq):
     s = _get(doc_id)
     with s["lock"]:
         doc = _doc(s)
+        _remember(s, req.page)
         page = doc[req.page]
         style = engine.nearby_style(page, req.x, req.y) if req.match_nearby else None
         if style:
@@ -172,18 +176,32 @@ def add(doc_id: str, req: AddReq):
         else:
             info = engine.add_text(doc, req.page, req.x, req.y, req.text,
                                    size=req.size or 11, color=req.color or "#000000")
-        _commit(s, doc)
-        return {"ok": True, **info, "can_undo": len(s["history"]) > 1}
+        return {"ok": True, **info, "page": req.page, "can_undo": bool(s["undo"])}
 
 
 @app.post("/api/doc/{doc_id}/undo")
 def undo(doc_id: str):
     s = _get(doc_id)
     with s["lock"]:
-        if len(s["history"]) > 1:
-            s["history"].pop()
-            s["doc"] = None
-        return {"ok": True, "can_undo": len(s["history"]) > 1}
+        if not s["undo"]:
+            return {"ok": True, "page": None, "can_undo": False}
+        n, data = s["undo"].pop()
+        doc = s["doc"]
+        doc.delete_page(n)
+        doc.insert_pdf(pymupdf.open(stream=data, filetype="pdf"), start_at=n)
+        return {"ok": True, "page": n, "can_undo": bool(s["undo"])}
+
+
+@app.get("/api/doc/{doc_id}/page/{n}.pdf")
+def page_pdf(doc_id: str, n: int):
+    """One page as its own small PDF, so the browser can redraw it after an edit."""
+    s = _get(doc_id)
+    with s["lock"]:
+        doc = _doc(s)
+        if not 0 <= n < doc.page_count:
+            raise HTTPException(404, "No such page")
+        data = _page_pdf(doc, n)
+    return Response(data, media_type="application/pdf", headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------- downloads
@@ -230,7 +248,9 @@ DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.docu
 @app.get("/api/doc/{doc_id}/download")
 def download(doc_id: str, format: str = Query("pdf", pattern="^(pdf|jpg|png|docx)$")):
     s = _get(doc_id)
-    data, base = s["history"][-1], _base(s) + "_edited"
+    base = _base(s) + "_edited"
+    with s["lock"]:
+        data = s["doc"].tobytes(garbage=3, deflate=True)
     if format == "pdf":
         return Response(data, media_type="application/pdf",
                         headers={"Content-Disposition": f'attachment; filename="{base}.pdf"'})
