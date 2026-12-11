@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF Editor — edit text in any PDF, free</title>
+<style>
+  :root{--ink:#17202e;--muted:#6b7686;--line:#e3e7ee;--bg:#f4f6f9;--accent:#2f6fed;--accent-soft:#e8f0fe;--danger:#d93f3f}
+  *{box-sizing:border-box}
+  [hidden]{display:none!important}
+  body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:var(--bg)}
+  header{position:sticky;top:0;z-index:20;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;padding:10px 18px;flex-wrap:wrap}
+  .brand{font-weight:700;font-size:18px;margin-right:auto}
+  .brand span{color:var(--accent)}
+  button,.btn{font:inherit;font-size:14px;border:1px solid var(--line);background:#fff;color:var(--ink);padding:8px 14px;border-radius:8px;cursor:pointer}
+  button:hover{border-color:#c5ccd8}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button.danger{color:var(--danger)}
+  button:disabled{opacity:.45;cursor:default}
+  .seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .seg button{border:0;border-radius:0;padding:8px 12px}
+  .seg button.on{background:var(--accent-soft);color:var(--accent);font-weight:600}
+  #drop{max-width:620px;margin:70px auto;background:#fff;border:2px dashed #c9d2df;border-radius:16px;padding:56px 24px;text-align:center}
+  #drop.over{border-color:var(--accent);background:var(--accent-soft)}
+  #drop h1{margin:0 0 8px;font-size:26px}
+  #drop p{color:var(--muted);margin:0 0 22px}
+  #pages{display:flex;flex-direction:column;align-items:center;gap:22px;padding:26px 12px 80px}
+  .page{position:relative;background:#fff;box-shadow:0 2px 14px rgba(20,30,50,.12);max-width:900px;width:100%}
+  .page img{display:block;width:100%;height:auto;user-select:none;-webkit-user-drag:none}
+  .layer{position:absolute;inset:0}
+  .w{position:absolute;border-radius:2px;cursor:text}
+  .w:hover{outline:1.5px solid rgba(47,111,237,.55);background:rgba(47,111,237,.07)}
+  .w.sel{outline:2px solid var(--accent);background:rgba(47,111,237,.16)}
+  body.add .w{pointer-events:none}
+  body.add .layer{cursor:crosshair}
+  #editor{position:absolute;z-index:30;display:none;background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 28px rgba(20,30,50,.18);padding:10px;gap:8px;align-items:center;flex-wrap:wrap;min-width:300px}
+  #editor input[type=text]{font:inherit;font-size:15px;padding:8px 10px;border:1px solid #c9d2df;border-radius:7px;flex:1;min-width:180px}
+  #editor .hint{width:100%;font-size:12px;color:var(--muted)}
+  #toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--ink);color:#fff;padding:10px 16px;border-radius:9px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw;text-align:center}
+  #toast.show{opacity:1}
+  .help{font-size:13px;color:var(--muted)}
+  .busy{cursor:progress}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">PDF<span>Edit</span></div>
+  <div class="seg" id="modes" hidden>
+    <button data-mode="edit" class="on" title="Click a word to change or delete it">✏️ Edit text</button>
+    <button data-mode="add" title="Click anywhere to add new text">➕ Add text</button>
+  </div>
+  <label class="help" id="lineWrap" hidden><input type="checkbox" id="lineMode"> Select whole line</label>
+  <button id="undo" hidden disabled>↶ Undo</button>
+  <button id="newFile" hidden>New file</button>
+  <button id="download" class="primary" hidden>⬇ Download PDF</button>
+</header>
+
+<div id="drop">
+  <h1>Edit text in your PDF</h1>
+  <p>Change, delete or add words. The text keeps the same position, size and colour, and the same font whenever the PDF allows it.</p>
+  <button class="primary" id="pick">Choose PDF</button>
+  <input type="file" id="file" accept="application/pdf,.pdf" hidden>
+  <p class="help" style="margin-top:16px">or drag &amp; drop it here · max 20 MB · files are deleted after 1 hour</p>
+</div>
+
+<div id="pages"></div>
+
+<div id="editor">
+  <input type="text" id="edText" placeholder="Type new text">
+  <button class="primary" id="edApply">Apply</button>
+  <button class="danger" id="edDelete">Delete</button>
+  <button id="edCancel">✕</button>
+  <div class="hint" id="edHint">Enter = apply · Esc = cancel · Shift+click to select more words</div>
+</div>
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+let DOC = null;           // {id, pages, sizes}
+let mode = "edit";
+let sel = { page: null, ids: new Set() };
+let addPoint = null;      // {page, x, y}
+let versions = 1;
+const wordsByPage = {};
+
+function toast(msg, ms = 2600) {
+  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), ms);
+}
+
+async function api(path, opts = {}) {
+  document.body.classList.add("busy");
+  try {
+    const r = await fetch(path, opts);
+    const isJson = (r.headers.get("content-type") || "").includes("json");
+    const data = isJson ? await r.json() : null;
+    if (!r.ok) throw new Error((data && data.detail) || "Something went wrong");
+    return data;
+  } finally { document.body.classList.remove("busy"); }
+}
+
+// ---------- upload ----------
+$("#pick").onclick = () => $("#file").click();
+$("#file").onchange = e => e.target.files[0] && upload(e.target.files[0]);
+const drop = $("#drop");
+["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e => { const f = e.dataTransfer.files[0]; if (f) upload(f); });
+
+async function upload(file) {
+  const fd = new FormData(); fd.append("file", file);
+  try {
+    DOC = await api("/api/upload", { method: "POST", body: fd });
+  } catch (e) { return toast(e.message); }
+  drop.hidden = true;
+  ["#modes", "#lineWrap", "#undo", "#newFile", "#download"].forEach(s => $(s).hidden = false);
+  versions = 1; $("#undo").disabled = true;
+  if (!DOC.has_text) toast("This PDF looks scanned (an image), so its words can't be edited yet. You can still add text.", 6000);
+  buildPages();
+}
+
+$("#newFile").onclick = () => location.reload();
+$("#download").onclick = () => { location.href = `/api/doc/${DOC.id}/download`; };
+
+// ---------- pages ----------
+function buildPages() {
+  const wrap = $("#pages"); wrap.innerHTML = "";
+  for (let n = 0; n < DOC.pages; n++) {
+    const [w, h] = DOC.sizes[n];
+    const div = document.createElement("div");
+    div.className = "page"; div.dataset.page = n;
+    div.style.aspectRatio = `${w} / ${h}`;
+    div.innerHTML = `<img alt="Page ${n + 1}"><div class="layer"></div>`;
+    div.querySelector(".layer").addEventListener("click", e => onLayerClick(e, n));
+    wrap.appendChild(div);
+    refreshPage(n);
+  }
+}
+
+async function refreshPage(n) {
+  const div = document.querySelector(`.page[data-page="${n}"]`);
+  div.querySelector("img").src = `/api/doc/${DOC.id}/page/${n}.png?v=${Date.now()}`;
+  const { words } = await api(`/api/doc/${DOC.id}/page/${n}/words`);
+  wordsByPage[n] = words;
+  const [pw, ph] = DOC.sizes[n];
+  const layer = div.querySelector(".layer"); layer.innerHTML = "";
+  for (const w of words) {
+    const el = document.createElement("div");
+    el.className = "w"; el.dataset.id = w.id;
+    el.style.left = (w.x0 / pw * 100) + "%";
+    el.style.top = (w.y0 / ph * 100) + "%";
+    el.style.width = ((w.x1 - w.x0) / pw * 100) + "%";
+    el.style.height = ((w.y1 - w.y0) / ph * 100) + "%";
+    el.title = `${w.font} · ${w.size}pt`;
+    el.addEventListener("click", e => { e.stopPropagation(); onWordClick(e, n, w); });
+    layer.appendChild(el);
+  }
+}
+
+// ---------- selecting words ----------
+function onWordClick(e, n, w) {
+  if (mode !== "edit") return;
+  const words = wordsByPage[n];
+  const lineIds = $("#lineMode").checked ? words.filter(x => x.line === w.line).map(x => x.id) : [w.id];
+  if (e.shiftKey && sel.page === n) lineIds.forEach(id => sel.ids.has(id) && !$("#lineMode").checked ? sel.ids.delete(id) : sel.ids.add(id));
+  else sel = { page: n, ids: new Set(lineIds) };
+  paintSelection();
+  openEditor();
+}
+
+function selectedWords() {
+  return (wordsByPage[sel.page] || []).filter(w => sel.ids.has(w.id))
+    .sort((a, b) => a.line - b.line || a.x0 - b.x0);
+}
+
+function paintSelection() {
+  document.querySelectorAll(".w.sel").forEach(el => el.classList.remove("sel"));
+  if (sel.page === null) return;
+  const layer = document.querySelector(`.page[data-page="${sel.page}"] .layer`);
+  sel.ids.forEach(id => layer.querySelector(`.w[data-id="${id}"]`)?.classList.add("sel"));
+}
+
+// ---------- floating editor ----------
+const ed = $("#editor"), edText = $("#edText");
+
+function placeEditor(pageIdx, xPt, yPt) {
+  const div = document.querySelector(`.page[data-page="${pageIdx}"]`);
+  const r = div.getBoundingClientRect();
+  const [pw, ph] = DOC.sizes[pageIdx];
+  let left = window.scrollX + r.left + xPt / pw * r.width;
+  const top = window.scrollY + r.top + yPt / ph * r.height + 8;
+  ed.style.display = "flex";
+  left = Math.max(8, Math.min(left, window.scrollX + document.documentElement.clientWidth - ed.offsetWidth - 8));
+  ed.style.left = left + "px"; ed.style.top = top + "px";
+}
+
+function openEditor() {
+  addPoint = null;
+  const ws = selectedWords(); if (!ws.length) return closeEditor();
+  edText.value = ws.map(w => w.text).join(" ");
+  $("#edDelete").hidden = false;
+  $("#edHint").textContent = "Enter = apply · Esc = cancel · Shift+click to select more words";
+  placeEditor(sel.page, ws[0].x0, Math.max(...ws.map(w => w.y1)));
+  edText.focus(); edText.select();
+}
+
+function closeEditor() {
+  ed.style.display = "none"; sel = { page: null, ids: new Set() }; addPoint = null; paintSelection();
+}
+
+$("#edCancel").onclick = closeEditor;
+edText.addEventListener("keydown", e => {
+  if (e.key === "Enter") apply();
+  if (e.key === "Escape") closeEditor();
+});
+$("#edApply").onclick = () => apply();
+$("#edDelete").onclick = () => apply("");
+
+async function apply(forceText) {
+  const text = forceText !== undefined ? forceText : edText.value;
+  try {
+    let res, page;
+    if (addPoint) {
+      if (!text.trim()) return closeEditor();
+      page = addPoint.page;
+      res = await api(`/api/doc/${DOC.id}/add`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ page, x: addPoint.x, y: addPoint.y, text })
+      });
+    } else {
+      page = sel.page;
+      res = await api(`/api/doc/${DOC.id}/edit`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ page, word_ids: [...sel.ids], text })
+      });
+    }
+    versions = res.versions; $("#undo").disabled = versions <= 1;
+    closeEditor();
+    await refreshPage(page);
+    if (text.trim() && res.same_font === false) toast("The original font couldn't be re-used here, so the closest standard font was used.", 4000);
+    else if (res.overflow > 1) toast("New text is longer than the old one. Check that it doesn't touch the next word.", 4000);
+    else toast(text.trim() ? "Done ✓" : "Deleted ✓", 1500);
+  } catch (e) { toast(e.message, 4000); }
+}
+
+// ---------- add-text mode ----------
+function onLayerClick(e, n) {
+  if (mode !== "add") { closeEditor(); return; }
+  const r = e.currentTarget.getBoundingClientRect();
+  const [pw, ph] = DOC.sizes[n];
+  const x = (e.clientX - r.left) / r.width * pw;
+  const y = (e.clientY - r.top) / r.height * ph;   // used as text baseline
+  sel = { page: null, ids: new Set() }; paintSelection();
+  addPoint = { page: n, x, y };
+  edText.value = "";
+  $("#edDelete").hidden = true;
+  $("#edHint").textContent = "Text sits on the line where you clicked and copies the style of the nearest text.";
+  placeEditor(n, x, y);
+  edText.focus();
+}
+
+document.querySelectorAll("#modes button").forEach(b => b.onclick = () => {
+  mode = b.dataset.mode;
+  document.querySelectorAll("#modes button").forEach(x => x.classList.toggle("on", x === b));
+  document.body.classList.toggle("add", mode === "add");
+  $("#lineWrap").hidden = mode !== "edit";
+  closeEditor();
+});
+
+$("#undo").onclick = async () => {
+  const res = await api(`/api/doc/${DOC.id}/undo`, { method: "POST" });
+  versions = res.versions; $("#undo").disabled = versions <= 1;
+  closeEditor();
+  for (let n = 0; n < DOC.pages; n++) refreshPage(n);
+};
+document.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "z" && DOC && document.activeElement !== edText) { e.preventDefault(); $("#undo").click(); }
+});
+</script>
+</body>
+</html>
