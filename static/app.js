@@ -114,7 +114,7 @@ function openPop(anchorEl, xFrac, yFrac, ctx, initialText) {
     $("#popSize").value = Math.round(ctx.photo.size);
     $("#popBold").checked = !!ctx.photo.bold;
     $("#popColor").value = ctx.photo.color;
-    $("#popFont").value = ctx.photo.family || UI.lastFamily || "sans";
+    $("#popFont").value = ctx.photo.family || "sans";
   }
   $("#popHint").textContent = ctx.hint || "Enter = apply · Esc = cancel";
   pop.hidden = false;
@@ -134,7 +134,6 @@ async function popApply(text) {
   if (!popCtx) return;
   const ctx = popCtx;
   const opts = ctx.photo ? { size: +$("#popSize").value || ctx.photo.size, bold: $("#popBold").checked, color: $("#popColor").value, family: $("#popFont").value } : {};
-  if (ctx.photo) UI.lastFamily = opts.family;   // remember the choice for the next edit
   pop.hidden = true; popCtx = null;
   try { await ctx.apply(text, opts); } catch (e) { UI.toast(e.message, 4500); }
   if (ctx.onClose) ctx.onClose();

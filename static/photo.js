@@ -30,6 +30,14 @@ const OCR = {
   },
 };
 
+function maskBox(m, W, H) {
+  let x0 = W, y0 = H, x1 = -1, y1 = -1;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (m[y * W + x]) {
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  return x1 < 0 ? null : { x0, y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+}
+
 /* A canvas whose words can be clicked, changed, deleted or added to. */
 class ScanSurface {
   constructor({ canvas, div, layer, onChange }) {
@@ -91,9 +99,68 @@ class ScanSurface {
         const t = (ws[0].x0 - bl.x0) / Math.max(1, bl.x1 - bl.x0);
         baseY = bl.y0 + (bl.y1 - bl.y0) * Math.max(0, Math.min(1, t));
       }
-      ws.forEach(w => { w.top = top; w.bot = bot; w.size = size; w.baseY = baseY; w.bold = style.bold; w.color = style.color; });
+      const family = this.detectFamily(ws, size, style.bold, baseY);
+      ws.forEach(w => { w.top = top; w.bot = bot; w.size = size; w.baseY = baseY; w.bold = style.bold; w.color = style.color; w.family = family; });
     });
     return words;
+  }
+
+  /* Which font style looks most like the original? Draw the longest words in each style
+     and compare the shapes with the real letters (overlap of the ink). */
+  detectFamily(ws, size, bold, baseY) {
+    const cand = [...ws].filter(w => w.text.length >= 3 && !/[\u0900-\u097F]/.test(w.text))
+      .sort((a, b) => b.text.length - a.text.length).slice(0, 3);
+    if (!cand.length) return "sans";
+    const scores = { sans: 0, serif: 0, mono: 0 };
+    const big = document.createElement("canvas"), bc = big.getContext("2d", { willReadFrequently: true });
+    for (const w of cand) {
+      const x0 = Math.floor(w.x0), y0 = Math.floor(w.y0), W = Math.ceil(w.x1) - x0, H = Math.ceil(w.y1) - y0;
+      if (W < 8 || H < 6 || W * H > 400000) continue;
+      const real = this.inkMask(x0, y0, W, H);
+      const rb = maskBox(real, W, H);
+      if (!rb) continue;
+      const out = document.createElement("canvas"); out.width = W; out.height = H;
+      const oc = out.getContext("2d", { willReadFrequently: true });
+      for (const fam of Object.keys(scores)) {
+        // draw the word large, find its ink box, then squeeze that box onto the real ink box
+        bc.font = `${bold ? 700 : 400} 100px ${this.fontFamily(w.text, fam)}`;
+        big.width = Math.ceil(bc.measureText(w.text).width) + 40; big.height = 170;
+        bc.font = `${bold ? 700 : 400} 100px ${this.fontFamily(w.text, fam)}`;
+        bc.fillStyle = "#000"; bc.fillText(w.text, 20, 125);
+        const bd = bc.getImageData(0, 0, big.width, big.height).data;
+        const bm = new Uint8Array(big.width * big.height);
+        for (let i = 0; i < bm.length; i++) bm[i] = bd[i * 4 + 3] > 110 ? 1 : 0;
+        const fb = maskBox(bm, big.width, big.height);
+        if (!fb) continue;
+        oc.clearRect(0, 0, W, H);
+        oc.drawImage(big, fb.x0, fb.y0, fb.w, fb.h, rb.x0, rb.y0, rb.w, rb.h);
+        const a = oc.getImageData(0, 0, W, H).data;
+        let inter = 0, uni = 0;
+        for (let i = 0, j = 3; i < real.length; i++, j += 4) {
+          const r = real[i], f = a[j] > 110;
+          if (r && f) inter++;
+          if (r || f) uni++;
+        }
+        scores[fam] += uni ? inter / uni : 0;
+      }
+    }
+    const pick = Object.entries(scores).sort((a, b) => b[1] - a[1])[0];
+    return pick[1] > 0 ? pick[0] : "sans";
+  }
+
+  inkMask(x0, y0, W, H) {
+    const d = this.ctx.getImageData(x0, y0, W, H).data, n = W * H;
+    // background = median of the border pixels
+    const ring = [];
+    for (let x = 0; x < W; x++) { ring.push(x * 4, ((H - 1) * W + x) * 4); }
+    for (let y = 0; y < H; y++) { ring.push(y * W * 4, (y * W + W - 1) * 4); }
+    const med = k => { const v = ring.map(i => d[i + k]).sort((a, b) => a - b); return v[v.length >> 1]; };
+    const bg = [med(0), med(1), med(2)];
+    const dist = new Float32Array(n); let mx = 0;
+    for (let i = 0; i < n; i++) { const q = i * 4; dist[i] = Math.abs(d[q] - bg[0]) + Math.abs(d[q + 1] - bg[1]) + Math.abs(d[q + 2] - bg[2]); if (dist[i] > mx) mx = dist[i]; }
+    const m = new Uint8Array(n);
+    for (let i = 0; i < n; i++) m[i] = dist[i] > mx * 0.45 ? 1 : 0;
+    return m;
   }
 
   fontFamily(text, family) {
