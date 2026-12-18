@@ -192,6 +192,29 @@ def undo(doc_id: str):
         return {"ok": True, "page": n, "can_undo": bool(s["undo"])}
 
 
+@app.post("/api/doc/{doc_id}/page/{n}/image")
+def replace_page_with_image(doc_id: str, n: int, file: UploadFile = File(...)):
+    """Scanned pages are edited as pictures in the browser; this puts the edited picture back in the PDF."""
+    s = _get(doc_id)
+    data = file.file.read()
+    if len(data) > MAX_MB * 1024 * 1024:
+        raise HTTPException(413, "Image is too large")
+    try:
+        pymupdf.Pixmap(data)
+    except Exception:
+        raise HTTPException(400, "Could not read the page picture")
+    with s["lock"]:
+        doc = _doc(s)
+        if not 0 <= n < doc.page_count:
+            raise HTTPException(404, "No such page")
+        _remember(s, n)
+        w, h = doc[n].rect.width, doc[n].rect.height
+        doc.delete_page(n)
+        page = doc.new_page(pno=n, width=w, height=h)
+        page.insert_image(page.rect, stream=data)
+        return {"ok": True, "page": n, "can_undo": bool(s["undo"])}
+
+
 @app.get("/api/doc/{doc_id}/page/{n}.pdf")
 def page_pdf(doc_id: str, n: int):
     """One page as its own small PDF, so the browser can redraw it after an edit."""

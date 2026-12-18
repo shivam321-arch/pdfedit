@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Noto+Sans+Devanagari:wght@400;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/style.css?v=5">
+<link rel="stylesheet" href="/static/style.css?v=7">
 </head>
 <body>
 
@@ -63,7 +63,7 @@
   <section class="faq" id="faq">
     <h2>Questions</h2>
     <details><summary>Why does the font sometimes look a little different?</summary><p>Some PDFs carry only part of their font, or store it in a form that can't be reused. Then the closest standard font is used, and the app tells you.</p></details>
-    <details><summary>Can I edit a scanned PDF?</summary><p>Not yet as a PDF. Save the page as an image and use the photo editor, which reads the text automatically.</p></details>
+    <details><summary>Can I edit a scanned PDF?</summary><p>Yes. Open it as usual and click “Make this page editable” on the page. The app reads the text on that page and you can change, delete or add words.</p></details>
     <details><summary>Does a long word move text to the next line?</summary><p>Words slide along the same line. Text does not flow onto the next line yet.</p></details>
   </section>
 
@@ -83,8 +83,8 @@
       </div>
       <label class="chk" title="Click selects the whole line"><input type="checkbox" id="lineMode"> Whole line</label>
       <label class="chk" title="After an edit or delete, the rest of the line slides over so no gap is left"><input type="checkbox" id="reflow" checked> Auto spacing</label>
-      <label class="chk" id="langWrap" hidden title="Language of the text in the photo">
-        <select id="ocrLang"><option value="eng">English text</option><option value="eng+hin">Hindi + English</option></select>
+      <label class="chk" id="langWrap" hidden title="Language of the text in photos and scanned pages">
+        <select id="ocrLang"><option value="eng">Text: English</option><option value="eng+hin">Text: Hindi + English</option></select>
       </label>
     </div>
 
@@ -114,6 +114,7 @@
   <div class="pop-row">
     <span class="pop-photo" hidden>
       <label title="Text size">Size <input type="number" id="popSize" min="4" max="400" step="1"></label>
+      <select id="popFont" title="Font style"><option value="sans">Sans (Arial)</option><option value="serif">Serif (Times)</option><option value="mono">Typewriter</option></select>
       <label title="Bold"><input type="checkbox" id="popBold"> <b>B</b></label>
       <label title="Text colour"><input type="color" id="popColor"></label>
     </span>
@@ -129,7 +130,7 @@
 <div id="dropShade" hidden><div>Drop your PDF or photo</div></div>
 <div id="toast"></div>
 
-<script src="/static/app.js?v=5"></script>
-<script src="/static/photo.js?v=5"></script>
+<script src="/static/app.js?v=7"></script>
+<script src="/static/photo.js?v=7"></script>
 </body>
 </html>

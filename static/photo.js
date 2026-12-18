@@ -1,4 +1,5 @@
-/* PDFEdit: photo editor. Runs fully in the browser (text is read with tesseract.js). */
+/* PDFEdit: editing text inside pictures (photos and scanned PDF pages).
+   Runs fully in the browser; text is read with tesseract.js. */
 const TESSERACT_URL = "https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js";
 const MAX_SIDE = 4000;
 
@@ -11,69 +12,49 @@ function loadScript(src) {
   });
 }
 
-const PhotoEditor = {
-  file: null, canvas: null, ctx: null, words: [], history: [], sel: null, lang: "eng",
-
-  async open(file) {
-    const img = await new Promise((res, rej) => {
-      const i = new Image();
-      i.onload = () => res(i); i.onerror = () => rej(new Error("Could not open this image"));
-      i.src = URL.createObjectURL(file);
-    }).catch(e => { UI.toast(e.message); return null; });
-    if (!img) return;
-    UI.cur = this; this.file = file; this.history = []; this.sel = null; this.words = [];
-    const k = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
-    const c = document.createElement("canvas");
-    c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
-    const ctx = c.getContext("2d", { willReadFrequently: true });
-    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
-    ctx.drawImage(img, 0, 0, c.width, c.height);
-    this.canvas = c; this.ctx = ctx;
-
-    showEditor("img", file.name, `${c.width} × ${c.height} px`);
-    const wrap = $("#pages"); wrap.innerHTML = "";
-    const div = document.createElement("div");
-    div.className = "page"; div.style.width = `min(${Math.max(320, c.width)}px, 100%)`;
-    div.appendChild(c);
-    const layer = document.createElement("div"); layer.className = "layer";
-    layer.addEventListener("click", e => this.layerClick(e));
-    div.appendChild(layer);
-    wrap.appendChild(div);
-    this.div = div; this.layer = layer;
-    await this.readText();
-  },
-
-  async readText() {
-    try {
-      UI.busy("Loading text reader…", 0);
-      await loadScript(TESSERACT_URL);
-      const worker = await Tesseract.createWorker(this.lang, 1, {
-        logger: m => { if (m.status === "recognizing text") UI.busy("Reading text in the photo…", m.progress); },
+/* one text-reader worker, reused for every page/photo (much faster than starting a new one) */
+const OCR = {
+  worker: null, lang: null, onProgress: null,
+  async read(canvas, lang, onProgress) {
+    await loadScript(TESSERACT_URL);
+    this.onProgress = onProgress;
+    if (!this.worker || this.lang !== lang) {
+      if (this.worker) await this.worker.terminate();
+      this.worker = await Tesseract.createWorker(lang, 1, {
+        logger: m => { if (m.status === "recognizing text" && this.onProgress) this.onProgress(m.progress); },
       });
-      const { data } = await worker.recognize(this.canvas);
-      await worker.terminate();
+      this.lang = lang;
+    }
+    const { data } = await this.worker.recognize(canvas);
+    return data;
+  },
+};
+
+/* A canvas whose words can be clicked, changed, deleted or added to. */
+class ScanSurface {
+  constructor({ canvas, div, layer, onChange }) {
+    this.canvas = canvas; this.ctx = canvas.getContext("2d", { willReadFrequently: true });
+    this.div = div; this.layer = layer; this.onChange = onChange || (() => {});
+    this.words = []; this.history = []; this.sel = null;
+  }
+
+  async read(lang, label = "Reading text…") {
+    UI.busy("Loading text reader…", 0);
+    try {
+      const data = await OCR.read(this.canvas, lang, p => UI.busy(label, p));
       this.words = this.buildWords(data);
       this.drawBoxes();
-      UI.busy(false);
-      if (!this.words.length) UI.toast("No text found in this photo. You can still add new text.", 5000);
-      else UI.toast(`Found ${this.words.length} words. Click one to edit it.`, 2500);
-    } catch (e) {
-      UI.busy(false); UI.toast(e.message || "Could not read the text", 6000);
-    }
-  },
+    } finally { UI.busy(false); }
+    return this.words.length;
+  }
 
-  /* turn tesseract output into our word list with line info, style guesses */
   buildWords(data) {
     let raw = [];
     const lines = data.lines && data.lines.length ? data.lines
       : (data.blocks || []).flatMap(b => (b.paragraphs || []).flatMap(p => p.lines || []));
-    if (lines.length && lines[0].words) {
-      lines.forEach((ln, li) => ln.words.forEach(w => raw.push({ w, li, ln })));
-    } else {
-      (data.words || []).forEach(w => raw.push({ w, li: null, ln: null }));
-    }
+    if (lines.length && lines[0].words) lines.forEach((ln, li) => ln.words.forEach(w => raw.push({ w, li, ln })));
+    else (data.words || []).forEach(w => raw.push({ w, li: null, ln: null }));
     raw = raw.filter(r => r.w.text && r.w.text.trim() && r.w.confidence > 25);
-    // fall back to grouping by height when tesseract did not give lines
     if (raw.some(r => r.li === null)) {
       raw.sort((a, b) => a.w.bbox.y0 - b.w.bbox.y0);
       let li = -1, lastMid = -1e9;
@@ -88,7 +69,6 @@ const PhotoEditor = {
       return { id: i, text: r.w.text.trim(), x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, line: r.li,
                baseline: r.w.baseline && r.w.baseline.has_baseline !== false ? r.w.baseline : (r.ln && r.ln.baseline) || null };
     });
-    // per line: top/bottom, baseline, font size by fitting the measured width
     const byLine = {};
     words.forEach(w => (byLine[w.line] = byLine[w.line] || []).push(w));
     Object.values(byLine).forEach(ws => {
@@ -98,7 +78,6 @@ const PhotoEditor = {
       const hasDesc = /[gjpqyQ,;()]/.test(text);
       const hSize = (bot - top) / (hasDesc ? 0.95 : 0.74);
       const span = ws[ws.length - 1].x1 - ws[0].x0;
-      // style from all words in the line: bold if the typical word has thick strokes
       const styles = ws.map(w => this.sampleStyle(w));
       const inks = styles.map(st => st.ink).sort((a, b) => a - b);
       const style = { color: styles[0].color, bold: inks[inks.length >> 1] > 0.34 };
@@ -115,13 +94,15 @@ const PhotoEditor = {
       ws.forEach(w => { w.top = top; w.bot = bot; w.size = size; w.baseY = baseY; w.bold = style.bold; w.color = style.color; });
     });
     return words;
-  },
+  }
 
-  fontFamily(text) {
-    return /[ऀ-ॿ]/.test(text) ? '"Noto Sans Devanagari", Arial, sans-serif' : "Arial, Helvetica, sans-serif";
-  },
+  fontFamily(text, family) {
+    if (/[\u0900-\u097F]/.test(text)) return '"Noto Sans Devanagari", Arial, sans-serif';
+    if (family === "serif") return '"Times New Roman", Times, "Liberation Serif", serif';
+    if (family === "mono") return '"Courier New", Courier, monospace';
+    return "Arial, Helvetica, sans-serif";
+  }
 
-  /* background colour = median of a ring around the box; text colour = pixels most unlike it */
   sampleStyle(w) {
     const c = this.canvas, pad = 3;
     const x0 = Math.max(0, Math.floor(w.x0) - pad), y0 = Math.max(0, Math.floor(w.y0) - pad);
@@ -144,11 +125,11 @@ const PhotoEditor = {
     const maxD = sorted.length ? sorted[0][0] : 0;
     const ink = sorted.filter(t => t[0] > maxD * 0.5).length / Math.max(1, inner.length);
     return { bg, color, ink };
-  },
+  }
 
   drawBoxes() {
     addWordBoxes(this.layer, this.words, this.canvas.width, this.canvas.height, (e, w) => this.wordClick(e, w));
-  },
+  }
 
   wordClick(e, w) {
     if (UI.mode !== "edit") return;
@@ -160,16 +141,16 @@ const PhotoEditor = {
     const c = this.canvas;
     openPop(this.div, ws[0].x0 / c.width, Math.max(...ws.map(x => x.y1)) / c.height, {
       canDelete: true,
-      photo: { size: ws[0].size, bold: ws[0].bold, color: ws[0].color },
+      photo: { size: ws[0].size, bold: ws[0].bold, color: ws[0].color, family: ws[0].family },
       hint: "Size, bold and colour were matched automatically. Adjust them if needed.",
       apply: (text, o) => this.replace(ws, text.trim(), o),
       onClose: () => { this.sel = null; paintSel(null, []); },
     }, ws.map(x => x.text).join(" "));
-  },
+  }
 
   selected() {
     return this.words.filter(x => this.sel && this.sel.has(x.id)).sort((a, b) => a.line - b.line || a.x0 - b.x0);
-  },
+  }
 
   followers(ws) {
     const first = ws[0], last = ws[ws.length - 1], ids = new Set(ws.map(w => w.id));
@@ -178,7 +159,7 @@ const PhotoEditor = {
     const out = []; let prev = last.x1;
     for (const w of c) { if (w.x0 - prev > Math.max(2.2 * h, 3 * first.size)) break; out.push(w); prev = w.x1; }
     return out;
-  },
+  }
 
   /* clear a rectangle by blending the colours just left and right of it, row by row */
   clearRect(x0, y0, x1, y1) {
@@ -201,65 +182,69 @@ const PhotoEditor = {
       }
     }
     this.ctx.putImageData(img, x0, y0);
-  },
+  }
 
   snapshot() {
     this.history.push({ img: this.ctx.getImageData(0, 0, this.canvas.width, this.canvas.height), words: JSON.parse(JSON.stringify(this.words)) });
     if (this.history.length > 15) this.history.shift();
-    UI.setUndo(true);
-  },
+  }
+
+  undoLocal() {
+    const h = this.history.pop();
+    if (!h) return false;
+    this.ctx.putImageData(h.img, 0, 0);
+    this.words = h.words; this.drawBoxes();
+    return true;
+  }
 
   drawText(text, x, baseY, o) {
     const ctx = this.ctx;
     ctx.save();
-    ctx.font = `${o.bold ? 700 : 400} ${o.size}px ${this.fontFamily(text)}`;
+    ctx.font = `${o.bold ? 700 : 400} ${o.size}px ${this.fontFamily(text, o.family)}`;
     ctx.fillStyle = o.color; ctx.textBaseline = "alphabetic";
     ctx.fillText(text, x, baseY);
     const width = ctx.measureText(text).width;
     ctx.restore();
     return width;
-  },
+  }
 
-  replace(ws, text, o) {
+  async replace(ws, text, o) {
     this.snapshot();
     const first = ws[0], last = ws[ws.length - 1];
     const pad = Math.max(2, (first.bot - first.top) * 0.12);
     const top = first.top - pad, bot = first.bot + pad;
     const follow = UI.reflow() ? this.followers(ws) : [];
     const ctx = this.ctx;
-
-    // measure the new text before drawing
-    ctx.font = `${o.bold ? 700 : 400} ${o.size}px ${this.fontFamily(text)}`;
+    ctx.font = `${o.bold ? 700 : 400} ${o.size}px ${this.fontFamily(text, o.family)}`;
     const newW = text ? ctx.measureText(text).width : 0;
 
-    let shift = 0, strip = null, stripBox = null;
+    let shift = 0, strip = null, stripX = 0;
     if (follow.length) {
       const gap = follow[0].x0 - last.x1;
       const target = text ? first.x0 + newW + gap : first.x0;
       shift = target - follow[0].x0;
       if (Math.abs(shift) > 0.5) {
-        stripBox = { x0: Math.floor(follow[0].x0 - 1), x1: Math.ceil(follow[follow.length - 1].x1 + 1) };
-        strip = ctx.getImageData(stripBox.x0, Math.floor(top), stripBox.x1 - stripBox.x0, Math.ceil(bot - top));
+        stripX = Math.floor(follow[0].x0 - 1);
+        strip = ctx.getImageData(stripX, Math.floor(top), Math.ceil(follow[follow.length - 1].x1 + 1) - stripX, Math.ceil(bot - top));
       } else follow.length = 0;
     }
-    // wipe selection (+ followers) and redraw
     const wipeX1 = follow.length ? follow[follow.length - 1].x1 + 1 : last.x1 + 1;
     this.clearRect(first.x0 - 1, top, wipeX1, bot);
     if (text) this.drawText(text, first.x0, first.baseY, o);
-    if (strip) this.putBlend(strip, stripBox.x0 + Math.round(shift), Math.floor(top));
+    if (strip) this.putBlend(strip, stripX + Math.round(shift), Math.floor(top));
 
-    // update the word list
     const ids = new Set(ws.map(w => w.id));
     this.words = this.words.filter(w => !ids.has(w.id));
     follow.forEach(w => { w.x0 += Math.round(shift); w.x1 += Math.round(shift); });
     if (text) {
       this.words.push({ ...first, id: Math.max(-1, ...this.words.map(w => w.id), ...ws.map(w => w.id)) + 1,
-        text, x1: first.x0 + newW, size: o.size, bold: o.bold, color: o.color });
+        text, x1: first.x0 + newW, size: o.size, bold: o.bold, color: o.color, family: o.family });
     }
     this.sel = null;
     this.drawBoxes();
+    await this.onChange();
     UI.toast(text ? "Updated ✓" : "Deleted ✓", 1300);
-  },
+  }
 
   /* paste a strip back; only its "ink" pixels are copied so the background stays smooth */
   putBlend(strip, x, y) {
@@ -269,7 +254,6 @@ const PhotoEditor = {
     const dst = this.ctx.getImageData(X0, y, X1 - X0, H), d = dst.data, s = strip.data;
     for (let yy = 0; yy < H; yy++) for (let xx = X0; xx < X1; xx++) {
       const si = (yy * W + (xx - x)) * 4, di = (yy * (X1 - X0) + (xx - X0)) * 4;
-      // compare strip pixel with the cleared background now under it
       const diff = Math.abs(s[si] - d[di]) + Math.abs(s[si + 1] - d[di + 1]) + Math.abs(s[si + 2] - d[di + 2]);
       const a = Math.min(1, diff / 60);
       d[di] = d[di] * (1 - a) + s[si] * a;
@@ -277,20 +261,19 @@ const PhotoEditor = {
       d[di + 2] = d[di + 2] * (1 - a) + s[si + 2] * a;
     }
     this.ctx.putImageData(dst, X0, y);
-  },
+  }
 
   layerClick(e) {
     if (UI.mode !== "add") { closePop(); return; }
     const r = this.layer.getBoundingClientRect(), c = this.canvas;
     const x = (e.clientX - r.left) / r.width * c.width, y = (e.clientY - r.top) / r.height * c.height;
-    // copy the style of the nearest line
     let near = null, bd = 1e9;
     this.words.forEach(w => { const d = Math.abs((w.top + w.bot) / 2 - y) + 0.2 * Math.min(Math.abs(w.x0 - x), Math.abs(w.x1 - x)); if (d < bd) { bd = d; near = w; } });
-    const style = near ? { size: near.size, bold: near.bold, color: near.color } : { size: Math.max(14, c.height / 40), bold: false, color: "#111111" };
+    const style = near ? { size: near.size, bold: near.bold, color: near.color, family: near.family } : { size: Math.max(14, c.height / 60), bold: false, color: "#111111" };
     openPop(this.div, x / c.width, y / c.height, {
       canDelete: false, photo: style,
       hint: "The text's bottom line goes where you clicked.",
-      apply: (text, o) => {
+      apply: async (text, o) => {
         if (!text.trim()) return;
         this.snapshot();
         const w = this.drawText(text.trim(), x, y, o);
@@ -298,30 +281,69 @@ const PhotoEditor = {
           y0: y - o.size * 0.75, y1: y + o.size * 0.2, top: y - o.size * 0.75, bot: y + o.size * 0.2, baseY: y,
           line: "add" + Date.now(), size: o.size, bold: o.bold, color: o.color });
         this.drawBoxes();
+        await this.onChange();
         UI.toast("Text added ✓", 1300);
       },
     }, "");
+  }
+}
+
+/* ================================================================ PHOTO EDITOR */
+const PhotoEditor = {
+  file: null, surface: null, lang: "eng",
+
+  async open(file) {
+    const img = await new Promise((res, rej) => {
+      const i = new Image();
+      i.onload = () => res(i); i.onerror = () => rej(new Error("Could not open this image"));
+      i.src = URL.createObjectURL(file);
+    }).catch(e => { UI.toast(e.message); return null; });
+    if (!img) return;
+    UI.cur = this; this.file = file;
+    const k = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+
+    showEditor("img", file.name, `${c.width} × ${c.height} px`);
+    const wrap = $("#pages"); wrap.innerHTML = "";
+    const div = document.createElement("div");
+    div.className = "page"; div.style.width = `min(${Math.max(320, c.width)}px, 100%)`;
+    div.appendChild(c);
+    const layer = document.createElement("div"); layer.className = "layer";
+    div.appendChild(layer);
+    wrap.appendChild(div);
+    this.surface = new ScanSurface({ canvas: c, div, layer, onChange: () => UI.setUndo(true) });
+    layer.addEventListener("click", e => this.surface.layerClick(e));
+    await this.readText();
+  },
+
+  async readText() {
+    try {
+      const n = await this.surface.read(this.lang, "Reading text in the photo…");
+      if (!n) UI.toast("No text found in this photo. You can still add new text.", 5000);
+      else UI.toast(`Found ${n} words. Click one to edit it.`, 2500);
+    } catch (e) { UI.toast(e.message || "Could not read the text", 6000); }
   },
 
   undo() {
     closePop();
-    const h = this.history.pop();
-    if (!h) return;
-    this.ctx.putImageData(h.img, 0, 0);
-    this.words = h.words; this.drawBoxes();
-    UI.setUndo(this.history.length > 0);
-    UI.toast("Undone", 1200);
+    if (this.surface.undoLocal()) UI.toast("Undone", 1200);
+    UI.setUndo(this.surface.history.length > 0);
   },
 
   async download(fmt) {
+    const canvas = this.surface.canvas;
     const base = (this.file.name.replace(/\.[^.]+$/, "") || "photo") + "_edited";
     if (fmt === "jpg" || fmt === "png") {
-      const blob = await new Promise(r => this.canvas.toBlob(r, fmt === "jpg" ? "image/jpeg" : "image/png", 0.93));
+      const blob = await new Promise(r => canvas.toBlob(r, fmt === "jpg" ? "image/jpeg" : "image/png", 0.93));
       return saveBlob(blob, `${base}.${fmt}`);
     }
     UI.busy(fmt === "pdf" ? "Making PDF…" : "Making Word file…");
     try {
-      const blob = await new Promise(r => this.canvas.toBlob(r, "image/jpeg", 0.93));
+      const blob = await new Promise(r => canvas.toBlob(r, "image/jpeg", 0.93));
       const fd = new FormData(); fd.append("file", blob, "photo.jpg");
       const r = await fetch(`/api/convert-image?format=${fmt}&name=${encodeURIComponent(this.file.name)}`, { method: "POST", body: fd });
       if (!r.ok) { let m = "Download failed"; try { m = (await r.json()).detail; } catch {} throw new Error(m); }
@@ -331,7 +353,6 @@ const PhotoEditor = {
 };
 
 $("#ocrLang").addEventListener("change", e => {
-  if (UI.cur !== PhotoEditor) return;
   PhotoEditor.lang = e.target.value;
-  PhotoEditor.readText();
+  if (UI.cur === PhotoEditor) PhotoEditor.readText();
 });

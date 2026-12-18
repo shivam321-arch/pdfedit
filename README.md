@@ -36,7 +36,7 @@ Open http://127.0.0.1:8000
 3. Deploy. Your site is live at `https://pdfedit-xxxx.onrender.com`.
 
 ## Known limits (version 1)
-- Scanned PDFs (photos of paper) have no real text, so words can't be edited (needs OCR — future).
+- Scanned PDF pages: click "Make this page editable"; the page text is read in the browser (tesseract.js) and edited like a photo. The edited page is saved back into the PDF as a picture.
 - Some PDFs (e.g. ones printed from a browser) use "Type3" fonts that can't be re-used;
   new text then uses the closest standard font.
 - "Auto-fix spacing" slides the rest of the same line left/right after an edit or delete. Text does not yet flow onto the next line.

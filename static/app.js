@@ -68,7 +68,7 @@ window.addEventListener("drop", e => { e.preventDefault(); dragDepth = 0; $("#dr
 function showEditor(kind, name, meta) {
   $("#home").hidden = true; $("#editorView").hidden = false;
   $("#fname").textContent = name; $("#fmeta").textContent = meta || "";
-  $("#langWrap").hidden = kind !== "img";
+  $("#langWrap").hidden = false;
   $("#pager").hidden = kind !== "pdf";
   $("#jpgNote").textContent = $("#pngNote").textContent = "";
   UI.setUndo(false); setMode("edit"); closePop();
@@ -114,6 +114,7 @@ function openPop(anchorEl, xFrac, yFrac, ctx, initialText) {
     $("#popSize").value = Math.round(ctx.photo.size);
     $("#popBold").checked = !!ctx.photo.bold;
     $("#popColor").value = ctx.photo.color;
+    $("#popFont").value = ctx.photo.family || UI.lastFamily || "sans";
   }
   $("#popHint").textContent = ctx.hint || "Enter = apply · Esc = cancel";
   pop.hidden = false;
@@ -132,7 +133,8 @@ function closePop() {
 async function popApply(text) {
   if (!popCtx) return;
   const ctx = popCtx;
-  const opts = ctx.photo ? { size: +$("#popSize").value || ctx.photo.size, bold: $("#popBold").checked, color: $("#popColor").value } : {};
+  const opts = ctx.photo ? { size: +$("#popSize").value || ctx.photo.size, bold: $("#popBold").checked, color: $("#popColor").value, family: $("#popFont").value } : {};
+  if (ctx.photo) UI.lastFamily = opts.family;   // remember the choice for the next edit
   pop.hidden = true; popCtx = null;
   try { await ctx.apply(text, opts); } catch (e) { UI.toast(e.message, 4500); }
   if (ctx.onClose) ctx.onClose();
@@ -216,7 +218,7 @@ const PdfEditor = {
       try { this.doc = await this.uploading; } catch (e) { UI.busy(false); return UI.toast(e.message, 5000); }
     }
     UI.busy(false);
-    UI.cur = this; this.words = {}; this.loaded = new Set(); this.sel = null; this.pending = []; this.running = 0;
+    UI.cur = this; this.words = {}; this.loaded = new Set(); this.sel = null; this.pending = []; this.running = 0; this.surfaces = {};
     const n = this.doc.pages;
     showEditor("pdf", file.name, `${n} page${n > 1 ? "s" : ""} · ${(file.size / 1048576).toFixed(1)} MB`);
     $("#pageCount").textContent = n; $("#pageNo").max = n;
@@ -227,7 +229,7 @@ const PdfEditor = {
     try {
       const info = await this.uploading;
       this.doc.id = info.id; this.doc.sizes = info.sizes; this.doc.has_text = info.has_text;
-      if (!info.has_text) UI.toast("This PDF looks scanned (it is a picture of text). Words can't be edited directly. Tip: download it as JPG and use the photo editor.", 8000);
+      if (!info.has_text) UI.toast("This PDF is scanned. Click “Make this page editable” on a page and the app will read its text.", 7000);
       for (const p of this.loaded) this.loadWords(p);
     } catch (e) { UI.toast(e.message, 6000); }
   },
@@ -278,7 +280,7 @@ const PdfEditor = {
       if (this.local) await this.renderLocal(n);
       else await this.renderServer(n);
     } catch (e) { this.loaded.delete(n); console.warn(e); return; }
-    if (force || !this.words[n]) await this.loadWords(n);
+    if (!this.surfaces[n] && (force || !this.words[n])) await this.loadWords(n);
     this.trim();
   },
 
@@ -287,7 +289,7 @@ const PdfEditor = {
     if (!this.local) return;
     for (const n of [...this.loaded]) {
       const r = this.pageDiv(n).getBoundingClientRect();
-      if (r.bottom < -3000 || r.top > innerHeight + 3000) {
+      if (!this.surfaces[n] && (r.bottom < -3000 || r.top > innerHeight + 3000)) {
         const c = this.pageDiv(n).querySelector("canvas");
         c.width = c.height = 0; c.hidden = true;
         this.loaded.delete(n);
@@ -296,6 +298,7 @@ const PdfEditor = {
   },
 
   async renderLocal(n) {
+    if (this.surfaces[n]) return;
     const div = this.pageDiv(n), canvas = div.querySelector("canvas");
     const src = this.override[n] || this.local;
     const page = await src.getPage(this.override[n] ? 1 : n + 1);
@@ -328,6 +331,7 @@ const PdfEditor = {
       this.words[n] = words;
       const [pw, ph] = this.doc.sizes[n];
       addWordBoxes(this.pageDiv(n).querySelector(".layer"), words, pw, ph, (e, w) => this.wordClick(e, n, w));
+      this.scanButton(n, !words.length && !this.surfaces[n]);
     } catch (e) { UI.toast(e.message); }
   },
 
@@ -338,6 +342,61 @@ const PdfEditor = {
       this.override[n] = await this.pdfjs.getDocument({ data: new Uint8Array(bytes) }).promise;
     }
     await this.load(n, true);
+  },
+
+  // ---------- scanned pages: read the text from the picture and edit it like a photo
+  scanButton(n, show) {
+    const div = this.pageDiv(n);
+    let b = div.querySelector(".scan-btn");
+    if (!show) { b?.remove(); return; }
+    if (b) return;
+    b = document.createElement("button");
+    b.className = "scan-btn";
+    b.innerHTML = "<b>Scanned page</b><span>Make this page editable</span>";
+    b.onclick = e => { e.stopPropagation(); this.makeEditable(n); };
+    div.appendChild(b);
+  },
+
+  async makeEditable(n) {
+    if (!this.local) return UI.toast("Your browser could not open this PDF for scanned editing.", 5000);
+    const div = this.pageDiv(n);
+    UI.busy("Preparing page…");
+    let surface;
+    try {
+      const page = await (this.override[n] || this.local).getPage(this.override[n] ? 1 : n + 1);
+      const base = page.getViewport({ scale: 1 });
+      const scale = Math.min(4, Math.max(2, 2200 / base.width));   // about 200 dpi, good for reading text
+      const vp = page.getViewport({ scale });
+      const c = document.createElement("canvas");
+      c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      div.querySelector("canvas").replaceWith(c);
+      div.querySelector(".ph")?.remove();
+      surface = new ScanSurface({ canvas: c, div, layer: div.querySelector(".layer"), onChange: () => this.saveScan(n) });
+      this.surfaces[n] = surface;
+      this.scanButton(n, false);
+    } catch (e) { UI.busy(false); return UI.toast(e.message || "Could not prepare this page", 5000); }
+    try {
+      const count = await surface.read($("#ocrLang").value, `Reading text on page ${n + 1}…`);
+      UI.toast(count ? `Found ${count} words on page ${n + 1}. Click one to edit it.` : "No text found on this page. You can still add text.", 3000);
+    } catch (e) { UI.toast(e.message || "Could not read the text", 6000); }
+  },
+
+  // send the edited picture of a scanned page to the server so downloads include it
+  async saveScan(n) {
+    const c = this.surfaces[n].canvas;
+    const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.92));
+    const fd = new FormData(); fd.append("file", blob, "page.jpg");
+    try {
+      const res = await api(`/api/doc/${this.doc.id}/page/${n}/image`, { method: "POST", body: fd });
+      UI.setUndo(res.can_undo);
+    } catch (e) {
+      this.surfaces[n].undoLocal();
+      UI.toast("Could not save this change: " + e.message, 5000);
+      throw e;
+    }
   },
 
   wordClick(e, n, w) {
@@ -359,6 +418,7 @@ const PdfEditor = {
   },
 
   layerClick(e, n) {
+    if (this.surfaces[n]) return this.surfaces[n].layerClick(e);
     if (UI.mode !== "add") { closePop(); return; }
     if (!this.doc.id) return UI.toast("Still uploading, one moment…", 1500);
     const r = e.currentTarget.getBoundingClientRect();
@@ -398,7 +458,10 @@ const PdfEditor = {
     try {
       const res = await api(`/api/doc/${this.doc.id}/undo`, { method: "POST" });
       UI.setUndo(res.can_undo);
-      if (res.page != null) await this.refresh(res.page);
+      if (res.page != null) {
+        if (this.surfaces[res.page]) this.surfaces[res.page].undoLocal();
+        else await this.refresh(res.page);
+      }
       UI.toast("Undone", 1200);
     } finally { UI.busy(false); }
   },
